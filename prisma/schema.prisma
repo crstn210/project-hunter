@@ -1,0 +1,286 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ========== ENUMS ==========
+enum JobStatus {
+  PENDING
+  REJECTED
+  MATCHED
+  APPLIED
+  INTERVIEW
+  OFFER
+  REJECTED_POST_APPLY
+}
+
+enum ApplicationChannel {
+  WEBSITE
+  EMAIL
+  LINKEDIN
+  OTHER
+}
+
+enum ArtifactType {
+  COVER_LETTER
+  COLD_EMAIL
+  LINKEDIN_MESSAGE
+  CUSTOM
+}
+
+enum FilterReason {
+  KEYWORD
+  AI
+  MANUAL
+  LOCATION
+  SALARY
+  COMPANY
+  REMOTE
+  WORK_MODEL
+}
+
+// ========== MODELS ==========
+
+model User {
+  id             String   @id @default(cuid())
+  email          String    @unique
+  emailVerified  DateTime? @map("email_verified") // Required by @auth/prisma-adapter
+  name           String?   // Extracted from CV by DeepSeek; also used by @auth/prisma-adapter
+  hashedPassword String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  // Relations
+  profile      Profile?
+  jobs         Job[]
+  applications Application[]
+  artifacts    Artifact[]
+
+  // For future multi‑tenant
+  planId       String?       @map("plan_id")
+  plan         Plan?         @relation(fields: [planId], references: [id])
+  subscription Subscription?
+
+  // Usage Tracking
+  aiUsageCount   Int       @default(0)
+  aiUsageResetAt DateTime? // End of month/billing cycle when usage resets
+
+  // Free-tier Application Cap (resets monthly)
+  applicationsThisMonth Int       @default(0) @map("applications_this_month")
+  applicationsResetAt   DateTime? @map("applications_reset_at")
+
+  // NextAuth OAuth Accounts
+  accounts      Account[]
+  sessions      Session[]
+
+  @@map("users")
+}
+
+// ========== NEXTAUTH MODELS ==========
+model Account {
+  id                 String  @id @default(cuid())
+  userId             String  @map("user_id")
+  type               String
+  provider           String
+  providerAccountId  String  @map("provider_account_id")
+  refresh_token      String? @db.Text
+  access_token       String? @db.Text
+  expires_at         Int?
+  token_type         String?
+  scope              String?
+  id_token           String? @db.Text
+  session_state      String?
+
+  user     User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@map("accounts")
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique @map("session_token")
+  userId       String   @map("user_id")
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+
+model Profile {
+  id     String @id @default(cuid())
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // CV & Skills
+  cvText String? // Raw CV text (encrypted in app layer)
+  cvJson String? // Structured CV (JSON)
+  skills String // Array of skills (e.g., ["React", "Next.js", "TypeScript"])
+
+  // Preferences (stored as JSON for flexibility)
+  preferences String // { remoteOnly: boolean, minSalary: number, locations: string[], industries: string[], blacklistedCompanies: string[] }
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("profiles")
+}
+
+model Job {
+  id          String    @id @default(cuid())
+  externalId  String?   @unique // ID from source platform (e.g., "yc-12345")
+  title       String
+  company     String
+  location    String?
+  salaryRange String? // Encrypted in app layer
+  description String
+  source      String // "yc", "wellfound", "remotive", "weworkremotely", etc.
+  url         String    @unique
+  status      JobStatus @default(PENDING)
+
+  // Timestamps
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  publishedAt DateTime? // When job was published on source
+
+  // Foreign keys
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // Relations
+  matchAnalysis MatchAnalysis?
+  artifacts     Artifact[]
+  application   Application?
+
+  // Indexes
+  @@index([userId, status])
+  @@index([externalId])
+  @@index([source, createdAt])
+  @@map("jobs")
+}
+
+model MatchAnalysis {
+  id    String @id @default(cuid())
+  jobId String @unique
+  job   Job    @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  score         Int // 0‑100
+  reasoning     String
+  missingSkills String // Skills missing from profile
+  filteredBy    FilterReason? // Why rejected (if rejected) - KEYWORD, AI, MANUAL
+
+  createdAt DateTime @default(now())
+
+  @@map("match_analyses")
+}
+
+model Artifact {
+  id    String @id @default(cuid())
+  jobId String
+  job   Job    @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  type        ArtifactType // COVER_LETTER, COLD_EMAIL, LINKEDIN_MESSAGE, CUSTOM
+  content     String
+  version     Int          @default(1) // Allow multiple versions
+  versionNote String? // Optional note about this version
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Foreign key to user who owns the job (denormalized for easier queries)
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  versions ArtifactVersion[]
+  
+  @@index([jobId, type])
+  @@map("artifacts")
+}
+
+model ArtifactVersion {
+  id          String   @id @default(cuid())
+  artifactId  String   @map("artifact_id")
+  artifact    Artifact @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  
+  content     String
+  version     Int
+  versionNote String?  @map("version_note")
+  
+  createdAt   DateTime @default(now())
+
+  @@unique([artifactId, version])
+  @@map("artifact_versions")
+}
+
+model Application {
+  id    String @id @default(cuid())
+  jobId String @unique
+  job   Job    @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  appliedAt          DateTime           @default(now())
+  channel            ApplicationChannel // WEBSITE, EMAIL, LINKEDIN, OTHER
+  followUpReminderAt DateTime? // When to remind user to follow up
+  status             JobStatus          @default(APPLIED) // APPLIED, INTERVIEW, OFFER, REJECTED_POST_APPLY
+
+  // Notes & tracking
+  notes                String?
+  interviewScheduledAt DateTime?
+  offerReceivedAt      DateTime?
+
+  // Foreign key to user
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("applications")
+}
+
+// ========== FUTURE SAAS MODELS ==========
+
+model Plan {
+  id           String  @id @default(cuid())
+  name         String // "Free", "Pro", "Enterprise"
+  description  String?
+  priceMonthly Int? // in cents
+  features     String // { maxJobsPerMonth: number, aiMatching: boolean, outreach: boolean, etc. }
+
+  users         User[]
+  subscriptions Subscription[]
+
+  @@map("plans")
+}
+
+model Subscription {
+  id                 String   @id @default(cuid())
+  userId             String   @unique
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  planId             String
+  plan               Plan     @relation(fields: [planId], references: [id])
+  
+  // Lemon Squeezy integration
+  lemonSqueezyCustomerId     String? @unique @map("lemon_squeezy_customer_id")
+  lemonSqueezySubscriptionId String? @unique @map("lemon_squeezy_subscription_id")
+  lemonSqueezyVariantId      String? @map("lemon_squeezy_variant_id")
+  
+  status             String // "active", "canceled", "past_due"
+  currentPeriodStart DateTime
+  currentPeriodEnd   DateTime
+
+  @@map("subscriptions")
+}
